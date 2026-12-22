@@ -37,6 +37,7 @@ public struct PiPRenderState: Sendable {
 public final class PiPOverlayManager: NSObject, ObservableObject {
     @Published public private(set) var isPiPActive: Bool = false
     @Published public private(set) var isPiPPossible: Bool = false
+    @Published public private(set) var pipStatusMessage: String = "画中画引擎初始化中…"
 
     public let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -51,6 +52,7 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         super.init()
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1.0).cgColor
+        setupControlTimebase()
         configureAudioSession()
         setupPiPController()
     }
@@ -61,15 +63,30 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         possibleObserver?.invalidate()
     }
 
-    /// Configures `.playback` + `.mixWithOthers` so PiP stays alive in background without
-    /// pausing the user's music or muting game sound effects.
+    private func setupControlTimebase() {
+        var timebase: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        ) == noErr, let tb = timebase {
+            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
+    }
+
+    /// Configures exclusive `.playback` + `.moviePlayback` audio session (WITHOUT `.mixWithOthers`,
+    /// which iOS explicitly forbids when starting `AVPictureInPictureController`).
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
         } catch {
-            // Non-fatal: system may re-activate when user taps Start PiP
+            DispatchQueue.main.async { [weak self] in
+                self?.pipStatusMessage = "音频会话启动失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -89,7 +106,10 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
     }
 
     private func setupPiPController() {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            pipStatusMessage = "当前设备不支持画中画"
+            return
+        }
 
         let contentSource = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: displayLayer,
@@ -103,12 +123,17 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
 
         possibleObserver = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
             DispatchQueue.main.async {
-                self?.isPiPPossible = ctrl.isPictureInPicturePossible
+                guard let self else { return }
+                self.isPiPPossible = ctrl.isPictureInPicturePossible
+                if ctrl.isPictureInPicturePossible && !self.isPiPActive {
+                    self.pipStatusMessage = "画中画已就绪 · 点击上方按钮或切后台自动浮出"
+                }
             }
         }
 
-        // Enqueue an initial crisp frame so iOS immediately marks the layer ready for PiP
+        // Start a gentle foreground keepalive + initial crisp frame so iOS immediately enables PiP
         render(state: .idle)
+        startKeepAliveTimer()
     }
 
     @MainActor
@@ -122,27 +147,49 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
 
     @MainActor
     public func startPiP() {
+        guard let pip = pipController else {
+            pipStatusMessage = "画中画控制器未就绪"
+            return
+        }
         startSilentAudioKeepAlive()
         render(state: latestState)
-        pipController?.invalidatePlaybackState()
-        if let pip = pipController, !pip.isPictureInPictureActive {
-            pip.startPictureInPicture()
-        }
+        pip.invalidatePlaybackState()
         startKeepAliveTimer()
+
+        if pip.isPictureInPictureActive {
+            return
+        }
+
+        if pip.isPictureInPicturePossible {
+            pipStatusMessage = "正在弹出画中画浮窗…"
+            pip.startPictureInPicture()
+        } else {
+            pipStatusMessage = "等待系统画中画就绪…"
+            // Retry shortly after audio session & first sample buffer settle
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
+                guard let self, let pip = self.pipController, !pip.isPictureInPictureActive else { return }
+                self.enqueueFrame(for: self.latestState)
+                pip.invalidatePlaybackState()
+                if pip.isPictureInPicturePossible {
+                    pip.startPictureInPicture()
+                } else {
+                    self.pipStatusMessage = "请检查「设置 → 通用 → 画中画 → 自动开启画中画」已打开，且通过 SideStore 直接安装本 App"
+                }
+            }
+        }
     }
 
     @MainActor
     public func stopPiP() {
-        keepAliveTimer?.invalidate()
-        keepAliveTimer = nil
         pipController?.stopPictureInPicture()
         stopSilentAudioKeepAlive()
+        pipStatusMessage = "画中画已关闭"
     }
 
     private func startKeepAliveTimer() {
         keepAliveTimer?.invalidate()
-        // Re-enqueue current crisp frame every 1.2s so iOS never freezes or dims the PiP surface
-        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+        // Keep feeding live frames (every 0.6s) so iOS PiP stays responsive & never freezes
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.enqueueFrame(for: self.latestState)
         }
@@ -582,6 +629,7 @@ extension PiPOverlayManager: AVPictureInPictureControllerDelegate {
     ) {
         DispatchQueue.main.async { [weak self] in
             self?.isPiPActive = true
+            self?.pipStatusMessage = "画中画已悬浮 · 现在可直接切到微信/五子棋"
         }
     }
 
@@ -590,9 +638,8 @@ extension PiPOverlayManager: AVPictureInPictureControllerDelegate {
     ) {
         DispatchQueue.main.async { [weak self] in
             self?.isPiPActive = false
-            self?.keepAliveTimer?.invalidate()
-            self?.keepAliveTimer = nil
             self?.stopSilentAudioKeepAlive()
+            self?.pipStatusMessage = "画中画已关闭"
         }
     }
 
@@ -602,6 +649,7 @@ extension PiPOverlayManager: AVPictureInPictureControllerDelegate {
     ) {
         DispatchQueue.main.async { [weak self] in
             self?.isPiPActive = false
+            self?.pipStatusMessage = "画中画启动失败: \(error.localizedDescription)"
         }
     }
 }

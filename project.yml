@@ -25,16 +25,16 @@ targets:
       - path: ios-app/Resources/rapfi
         type: folder
         buildPhase: resources
-    info:
-      path: ios-app/Info.plist
     entitlements:
       path: ios-app/GomokuMaster.entitlements
     settings:
       base:
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ios-app/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.gomokumaster.ios.tianyuan
         PRODUCT_NAME: GomokuMaster
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/rust-core/include"
         HEADER_SEARCH_PATHS:

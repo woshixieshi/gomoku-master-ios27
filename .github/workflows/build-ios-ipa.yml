@@ -88,6 +88,21 @@ jobs:
             BUILD_DIR="$PWD/build-xcode" \
             build
 
+      - name: Verify compiled Info.plist preserves UIBackgroundModes (screen-capture & audio)
+        run: |
+          python3 - <<'PY'
+          import plistlib, pathlib
+          p = pathlib.Path("build-xcode/Release-iphoneos/GomokuMaster.app/Info.plist")
+          pl = plistlib.loads(p.read_bytes())
+          modes = pl.get("UIBackgroundModes", [])
+          print("Compiled UIBackgroundModes:", modes)
+          print("Compiled CFBundleDisplayName:", pl.get("CFBundleDisplayName"))
+          assert "screen-capture" in modes, f"Missing screen-capture in {modes}"
+          assert "audio" in modes, f"Missing audio in {modes}"
+          assert "NSScreenCaptureUsageDescription" in pl, "Missing NSScreenCaptureUsageDescription"
+          print("OK: Info.plist verified!")
+          PY
+
       - name: Package unsigned .ipa for SideStore / LiveContainer
         run: |
           mkdir -p dist/Payload

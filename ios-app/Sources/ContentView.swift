@@ -18,9 +18,9 @@ public struct ContentView: View {
                 VStack(spacing: 14) {
                     heroStatusBanner
                     twoStepLaunchCard
+                    pipPreviewAndStyleCard
                     recommendationCard
                     boardSectionCard
-                    pipPreviewAndStyleCard
                     engineControlsCard
                 }
                 .padding(.horizontal, 14)
@@ -260,15 +260,15 @@ public struct ContentView: View {
 
     // MARK: - 5. Live PiP Surface Host & Style Selector
     private var pipPreviewAndStyleCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("画中画浮窗样式")
+                Text("画中画浮窗实时预览")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white.opacity(0.75))
                 Spacer()
-                Text(vm.pipManager.isPiPActive ? "已悬浮" : "预览就绪")
+                Text(vm.pipManager.isPiPActive ? "已悬浮" : (vm.pipManager.isPiPPossible ? "就绪可弹" : "准备中"))
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(vm.pipManager.isPiPActive ? accentJade : .white.opacity(0.55))
+                    .foregroundStyle(vm.pipManager.isPiPActive || vm.pipManager.isPiPPossible ? accentJade : accentGold)
             }
 
             Picker("画中画样式", selection: $vm.pipStyle) {
@@ -278,14 +278,19 @@ public struct ContentView: View {
             }
             .pickerStyle(.segmented)
 
-            // Embedded live AVSampleBufferDisplayLayer host (required by iOS to activate PiP)
+            // Embedded live AVSampleBufferDisplayLayer host (kept visible on-screen so iOS activates PiP immediately)
             PiPHostPreviewView(displayLayer: vm.pipManager.displayLayer)
-                .frame(height: vm.pipStyle == .miniBoard ? 180 : 120)
+                .frame(height: vm.pipStyle == .miniBoard ? 136 : 104)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(.white.opacity(0.12), lineWidth: 1)
                 )
+
+            Text(vm.pipManager.pipStatusMessage)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.68))
+                .lineLimit(2)
         }
         .padding(12)
         .background(cardSurface, in: RoundedRectangle(cornerRadius: 14))

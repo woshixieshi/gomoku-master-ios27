@@ -30,12 +30,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable {
     private var lastFrameTimestamp: CFTimeInterval = 0
     private var minFrameIntervalSec: CFTimeInterval = 0.22 // ~4.5 FPS: snappy yet cool battery
     private var appIsForeground: Bool = true
+    private var backgroundResumeTime: CFTimeInterval = 0
     private var isCapturingFlag: Bool = false
 
     public var isCapturing: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return isCapturingFlag
+        stateLock.withLock { isCapturingFlag }
     }
 
     public override init() {
@@ -50,6 +49,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable {
 
     private func observeAppLifecycle() {
         NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.setForeground(true)
+        }
+        NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -57,31 +63,29 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable {
             self?.setForeground(true)
         }
         NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.setForeground(false)
-        }
-        NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.setForeground(false)
+            // Wait 0.45s after entering background so the iOS app-switch animation finishes
+            // and our own UI board is completely off screen before locking onto the target game.
+            self?.setForeground(false, graceSeconds: 0.45)
         }
     }
 
-    private func setForeground(_ active: Bool) {
-        stateLock.lock()
-        appIsForeground = active
-        stateLock.unlock()
+    private func setForeground(_ active: Bool, graceSeconds: CFTimeInterval = 0) {
+        stateLock.withLock {
+            appIsForeground = active
+            backgroundResumeTime = active ? 0 : (CACurrentMediaTime() + graceSeconds)
+        }
     }
 
-    private func isAppForeground() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return appIsForeground
+    private func shouldSkipFrame(at now: CFTimeInterval) -> Bool {
+        stateLock.withLock {
+            if appIsForeground { return true }
+            if now < backgroundResumeTime { return true }
+            return false
+        }
     }
 
     /// Opens the native iOS 27 system ScreenCaptureKit content picker for full-display capture.
@@ -235,8 +239,9 @@ extension ScreenCaptureManager: SCStreamOutput {
     ) {
         guard type == .screen, sampleBuffer.isValid else { return }
 
-        // Skip while our own app is active in foreground so we never lock onto our own board UI
-        if isAppForeground() {
+        let now = CACurrentMediaTime()
+        // Skip while our own app is active in foreground or still mid-transition into App Switcher
+        if shouldSkipFrame(at: now) {
             return
         }
 
@@ -253,7 +258,6 @@ extension ScreenCaptureManager: SCStreamOutput {
         }
 
         // Manual throttle (~4.5 FPS) — zero CPU waste and cool thermals
-        let now = CACurrentMediaTime()
         if now - lastFrameTimestamp < minFrameIntervalSec {
             return
         }
