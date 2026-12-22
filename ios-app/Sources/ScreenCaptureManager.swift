@@ -114,39 +114,50 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Builds a lightweight portrait-scaled BGRA8 `SCStreamConfiguration`.
-    /// Note: `minimumFrameInterval` is intentionally NOT set because it is unavailable on iOS 27;
-    /// throttling is handled cleanly inside `stream(_:didOutputSampleBuffer:of:)`.
+    /// Builds a lightweight portrait-scaled `SCStreamConfiguration` for iOS 27.
+    /// Note: `pixelFormat`, `queueDepth`, and `minimumFrameInterval` are macOS-only (unavailable on iOS 27);
+    /// pixel format adaptation (BGRA / NV12 / HDR) is handled in `EngineBridge`, and frame throttling
+    /// is performed directly inside `stream(_:didOutputSampleBuffer:of:)`.
     @MainActor
     private func makeStreamConfiguration() -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        let bounds = UIScreen.main.bounds
+        let bounds = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.screen.bounds ?? CGRect(x: 0, y: 0, width: 393, height: 852)
         let aspect = bounds.height / max(bounds.width, 1.0)
 
-        // Downscale on GPU to ~540px wide so each BGRA frame is ~2.5 MB and Rust CV runs in <6ms.
+        // Downscale on GPU to ~540px wide so each frame is lightweight and Rust CV runs in <6ms.
         let targetWidth = 540
         let rawHeight = Int((Double(targetWidth) * aspect).rounded())
         let targetHeight = max(200, rawHeight & ~1) // even pixel height
 
         config.width = targetWidth
         config.height = targetHeight
-        config.pixelFormat = kCVPixelFormatType_32BGRA
         config.capturesAudio = false
-        config.queueDepth = 3
         return config
+    }
+
+    private func setStreamState(_ newStream: SCStream?, capturing: Bool, resetTimestamp: Bool = false) {
+        stateLock.withLock {
+            self.stream = newStream
+            self.isCapturingFlag = capturing
+            if resetTimestamp {
+                self.lastFrameTimestamp = 0
+            }
+        }
+    }
+
+    private func takePreviousStream() -> SCStream? {
+        stateLock.withLock {
+            let prev = self.stream
+            self.stream = nil
+            return prev
+        }
     }
 
     private func startStream(with filter: SCContentFilter) {
         Task {
-            // Tear down any previous stream cleanly before creating the new stream
-            let oldStream: SCStream? = {
-                stateLock.lock()
-                defer { stateLock.unlock() }
-                let prev = stream
-                stream = nil
-                return prev
-            }()
-            if let oldStream {
+            if let oldStream = takePreviousStream() {
                 try? await oldStream.stopCapture()
             }
 
@@ -156,21 +167,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable {
             do {
                 try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
                 try await newStream.startCapture()
-
-                stateLock.lock()
-                self.stream = newStream
-                self.isCapturingFlag = true
-                self.lastFrameTimestamp = 0
-                stateLock.unlock()
+                setStreamState(newStream, capturing: true, resetTimestamp: true)
 
                 await MainActor.run {
                     self.onStateChanged?(true, "实时识屏运行中 · 切到微信/五子棋即可自动算步（0 MB 占用）")
                 }
             } catch {
-                stateLock.lock()
-                self.stream = nil
-                self.isCapturingFlag = false
-                stateLock.unlock()
+                setStreamState(nil, capturing: false)
 
                 await MainActor.run {
                     self.onStateChanged?(false, "启动识屏失败: \(error.localizedDescription)")

@@ -55,6 +55,7 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: CoreGraphics.framework
+      - sdk: CoreImage.framework
       - sdk: QuartzCore.framework
       - sdk: UIKit.framework
       - sdk: SwiftUI.framework

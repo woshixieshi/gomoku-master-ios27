@@ -49,8 +49,9 @@ public struct BoardCanvasView: View {
                     )
 
                     // Subtle inner bevel border
+                    let bevelPath = RoundedRectangle(cornerRadius: 15).path(in: rect.insetBy(dx: 1.5, dy: 1.5))
                     context.stroke(
-                        boardPath.inset(by: 1.5),
+                        bevelPath,
                         with: .color(Color(red: 0.45, green: 0.29, blue: 0.14).opacity(0.65)),
                         lineWidth: 2
                     )

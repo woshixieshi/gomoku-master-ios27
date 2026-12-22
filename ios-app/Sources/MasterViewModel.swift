@@ -29,9 +29,7 @@ public final class MasterViewModel: ObservableObject {
     // MARK: - User Preferences
     @Published public var rule: RuleSet = .freestyle {
         didSet {
-            activeRuleLock.lock()
-            activeRuleShadow = rule
-            activeRuleLock.unlock()
+            syncState.setRule(rule)
             triggerSandboxReanalyzeIfNeeded()
         }
     }
@@ -48,12 +46,34 @@ public final class MasterViewModel: ObservableObject {
     private let captureManager = ScreenCaptureManager()
 
     private let searchQueue = DispatchQueue(label: "com.gomokumaster.ios.search", qos: .userInitiated)
-    private let activeRuleLock = NSLock()
-    private var activeRuleShadow: RuleSet = .freestyle
-    private let searchGenerationLock = NSLock()
-    private var searchGeneration: UInt64 = 0
+    private let syncState = AtomicSyncState()
     private var sandboxHistory: [BoardPoint] = []
     private var cancellables = Set<AnyCancellable>()
+
+    private final class AtomicSyncState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var rule: RuleSet = .freestyle
+        private var generation: UInt64 = 0
+
+        func setRule(_ r: RuleSet) {
+            lock.withLock { rule = r }
+        }
+
+        func getRule() -> RuleSet {
+            lock.withLock { rule }
+        }
+
+        func nextGeneration() -> UInt64 {
+            lock.withLock {
+                generation &+= 1
+                return generation
+            }
+        }
+
+        func currentGeneration() -> UInt64 {
+            lock.withLock { generation }
+        }
+    }
 
     public init() {
         wireSubsystems()
@@ -183,10 +203,7 @@ public final class MasterViewModel: ObservableObject {
     // MARK: - Live Frame Processing (Background Vision -> Rapfi NNUE -> PiP HUD)
 
     nonisolated private func handleCapturedPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        activeRuleLock.lock()
-        let currentRule = activeRuleShadow
-        activeRuleLock.unlock()
-
+        let currentRule = syncState.getRule()
         guard let snap = bridge.processPixelBuffer(pixelBuffer, rule: currentRule) else {
             return
         }
@@ -234,35 +251,23 @@ public final class MasterViewModel: ObservableObject {
         }
     }
 
-    private func nextSearchGeneration() -> UInt64 {
-        searchGenerationLock.lock()
-        defer { searchGenerationLock.unlock() }
-        searchGeneration &+= 1
-        return searchGeneration
-    }
-
-    private func currentSearchGeneration() -> UInt64 {
-        searchGenerationLock.lock()
-        defer { searchGenerationLock.unlock() }
-        return searchGeneration
-    }
-
     private func scheduleAnalysis(cells: [Stone], orderedXY: [Int32], side: Stone) {
-        let gen = nextSearchGeneration()
+        let gen = syncState.nextGeneration()
         let activeRule = self.rule
         let turnMs = self.thinkTimeMs
         let threads = Int32(max(2, min(ProcessInfo.processInfo.activeProcessorCount / 2, 4)))
+        let syncBox = self.syncState
+        let engineBridge = self.bridge
 
         // Cancel any previous in-flight Rapfi search immediately when a new stone lands
-        bridge.stopSearch()
+        engineBridge.stopSearch()
         isThinking = true
         pushPiPUpdate()
 
         searchQueue.async { [weak self] in
-            guard let self else { return }
-            if self.currentSearchGeneration() != gen { return }
+            if syncBox.currentGeneration() != gen { return }
 
-            let result = self.bridge.analyze(
+            let result = engineBridge.analyze(
                 cells: cells,
                 orderedXY: orderedXY,
                 sideToMove: side,
@@ -273,7 +278,7 @@ public final class MasterViewModel: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard self.currentSearchGeneration() == gen else { return }
+                guard self.syncState.currentGeneration() == gen else { return }
                 self.isThinking = false
                 self.recommendation = result
 

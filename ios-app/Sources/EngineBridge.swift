@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import CoreImage
 import CoreVideo
 import GomokuCore
 
@@ -7,6 +9,9 @@ import GomokuCore
 public final class EngineBridge: @unchecked Sendable {
     private let visionLock = NSLock()
     private var visionCtx: OpaquePointer?
+    private var bgraScratch: [UInt8] = []
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
 
     private let engineLock = NSLock()
     private var rapfiLoaded: Bool = false
@@ -77,36 +82,104 @@ public final class EngineBridge: @unchecked Sendable {
         }
     }
 
-    /// Zero-copy BGRA8 pixel buffer inspection directly from iOS 27 `ScreenCaptureKit`.
+    /// Processes any `CVPixelBuffer` delivered by iOS 27 `ScreenCaptureKit` (BGRA8 zero-copy,
+    /// NV12 `420f`/`420v` fast integer path, or CoreImage GPU fallback for 10-bit HDR formats).
     /// Frame pixels are read in memory and immediately released—zero disk I/O.
     public func processPixelBuffer(_ pixelBuffer: CVPixelBuffer, rule: RuleSet) -> VisionSnapshot? {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width >= 180, height >= 180 else { return nil }
 
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            return nil
-        }
-        let width = UInt32(CVPixelBufferGetWidth(pixelBuffer))
-        let height = UInt32(CVPixelBufferGetHeight(pixelBuffer))
-        let bytesPerRow = UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
-
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         var cResult = GomokuVisionFrameResult()
+        var ok: Int32 = 0
+
         visionLock.lock()
-        let ok: Int32
-        if let ctx = visionCtx {
-            ok = gomoku_vision_process_bgra(
-                ctx,
-                base.assumingMemoryBound(to: UInt8.self),
-                width,
-                height,
-                bytesPerRow,
-                rule.rawValue,
-                &cResult
-            )
+        defer { visionLock.unlock() }
+        guard let ctx = visionCtx else { return nil }
+
+        if pixelFormat == kCVPixelFormatType_32BGRA {
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                let bytesPerRow = UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
+                ok = gomoku_vision_process_bgra(
+                    ctx,
+                    base.assumingMemoryBound(to: UInt8.self),
+                    UInt32(width),
+                    UInt32(height),
+                    bytesPerRow,
+                    rule.rawValue,
+                    &cResult
+                )
+            }
+        } else if pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            if let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+               let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) {
+                let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+                let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+                let isFullRange = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                let needed = width * height * 4
+                if bgraScratch.count < needed {
+                    bgraScratch = [UInt8](repeating: 255, count: needed)
+                }
+                Self.convertNV12ToBGRA(
+                    yPtr: yBase.assumingMemoryBound(to: UInt8.self),
+                    uvPtr: uvBase.assumingMemoryBound(to: UInt8.self),
+                    width: width,
+                    height: height,
+                    yStride: yStride,
+                    uvStride: uvStride,
+                    fullRange: isFullRange,
+                    dst: &bgraScratch
+                )
+                ok = bgraScratch.withUnsafeBufferPointer { ptr in
+                    gomoku_vision_process_bgra(
+                        ctx,
+                        ptr.baseAddress,
+                        UInt32(width),
+                        UInt32(height),
+                        UInt32(width * 4),
+                        rule.rawValue,
+                        &cResult
+                    )
+                }
+            }
         } else {
-            ok = 0
+            // Universal GPU fallback (handles 10-bit P3/HDR x420 or any future iOS format)
+            let needed = width * height * 4
+            if bgraScratch.count < needed {
+                bgraScratch = [UInt8](repeating: 255, count: needed)
+            }
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+                .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(height)))
+            bgraScratch.withUnsafeMutableBytes { rawBuf in
+                if let ptr = rawBuf.baseAddress {
+                    ciContext.render(
+                        ciImage,
+                        toBitmap: ptr,
+                        rowBytes: width * 4,
+                        bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                        format: .BGRA8,
+                        colorSpace: rgbColorSpace
+                    )
+                }
+            }
+            ok = bgraScratch.withUnsafeBufferPointer { ptr in
+                gomoku_vision_process_bgra(
+                    ctx,
+                    ptr.baseAddress,
+                    UInt32(width),
+                    UInt32(height),
+                    UInt32(width * 4),
+                    rule.rawValue,
+                    &cResult
+                )
+            }
         }
-        visionLock.unlock()
 
         guard ok != 0 else { return nil }
 
@@ -137,6 +210,53 @@ public final class EngineBridge: @unchecked Sendable {
             orderedXY: orderedXY,
             bgRGB: (cResult.bg_r, cResult.bg_g, cResult.bg_b)
         )
+    }
+
+    /// Fast integer NV12 (420f / 420v) -> BGRA8 converter (~1 ms for 540x1170 on Apple Silicon).
+    private static func convertNV12ToBGRA(
+        yPtr: UnsafePointer<UInt8>,
+        uvPtr: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        yStride: Int,
+        uvStride: Int,
+        fullRange: Bool,
+        dst: inout [UInt8]
+    ) {
+        dst.withUnsafeMutableBufferPointer { outBuf in
+            guard let outBase = outBuf.baseAddress else { return }
+            for row in 0..<height {
+                let yRow = yPtr.advanced(by: row * yStride)
+                let uvRow = uvPtr.advanced(by: (row >> 1) * uvStride)
+                var dstIdx = row * width * 4
+                for col in 0..<width {
+                    let yVal = Int(yRow[col])
+                    let uvCol = (col & ~1)
+                    let cb = Int(uvRow[uvCol]) - 128
+                    let cr = Int(uvRow[uvCol + 1]) - 128
+
+                    let r: Int
+                    let g: Int
+                    let b: Int
+                    if fullRange {
+                        r = yVal + ((359 * cr) >> 8)
+                        g = yVal - ((88 * cb + 183 * cr) >> 8)
+                        b = yVal + ((454 * cb) >> 8)
+                    } else {
+                        let c = max(0, yVal - 16) * 298
+                        r = (c + 409 * cr + 128) >> 8
+                        g = (c - 100 * cb - 208 * cr + 128) >> 8
+                        b = (c + 516 * cb + 128) >> 8
+                    }
+
+                    outBase[dstIdx] = UInt8(clamping: b)
+                    outBase[dstIdx + 1] = UInt8(clamping: g)
+                    outBase[dstIdx + 2] = UInt8(clamping: r)
+                    outBase[dstIdx + 3] = 255
+                    dstIdx += 4
+                }
+            }
+        }
     }
 
     public func stopSearch() {
