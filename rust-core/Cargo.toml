@@ -1,0 +1,15 @@
+[package]
+name = "gomoku-ios-core"
+version = "1.0.0"
+edition = "2024"
+description = "Zero-dependency Rust C-ABI pure-vision Gomoku board locker, stone classifier, and fallback AI core for iOS 27"
+
+[lib]
+name = "gomoku_ios_core"
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

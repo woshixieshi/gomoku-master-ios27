@@ -1,0 +1,11 @@
+build-libs/
+build-rapfi-ios/
+build-xcode/
+dist/
+GomokuMaster.xcodeproj/
+rapfi-bridge/vendor/
+rust-core/target/
+ios-app/Resources/rapfi/*.bin
+ios-app/Resources/rapfi/*.lz4
+ios-app/Resources/rapfi/config.toml
+.DS_Store

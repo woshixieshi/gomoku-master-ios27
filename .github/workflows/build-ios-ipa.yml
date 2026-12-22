@@ -1,0 +1,104 @@
+name: Build iOS 27 Unsigned IPA (SideStore)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master, 'build/**' ]
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned IPA (iOS 27 ARM64 + Rapfi Mix9sVQ)
+    runs-on: xcode-27
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Apple toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install build tools (XcodeGen, CMake, Ninja, p7zip)
+        run: |
+          brew install xcodegen cmake ninja p7zip
+
+      - name: Setup Rust iOS ARM64 toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add aarch64-apple-ios
+
+      - name: Build Rust portrait vision & fallback core (aarch64-apple-ios)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export IPHONEOS_DEPLOYMENT_TARGET=27.0
+          mkdir -p build-libs/ios-arm64
+          cd rust-core
+          cargo test --release
+          cargo build --release --target aarch64-apple-ios
+          cp target/aarch64-apple-ios/release/libgomoku_ios_core.a ../build-libs/ios-arm64/
+
+      - name: Clone Rapfi 250615 and build in-process ARM64 NEON+DotProd static library
+        run: |
+          git clone --depth 1 --branch 250615 https://github.com/dotb1ue/rapfi.git rapfi-bridge/vendor/rapfi
+          cmake -S rapfi-bridge -B build-rapfi-ios -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DBUILD_BRIDGE_TEST=OFF
+          cmake --build build-rapfi-ios --parallel
+          cp build-rapfi-ios/librapfi_ios_bridge.a build-libs/ios-arm64/
+          cp build-rapfi-ios/lz4/liblz4.a build-libs/ios-arm64/
+          cp build-rapfi-ios/zip/libzip.a build-libs/ios-arm64/
+          ls -lh build-libs/ios-arm64/
+
+      - name: Download official Rapfi 250615 Mix9sVQ NNUE weights (weights only, no desktop binaries)
+        run: |
+          mkdir -p /tmp/rapfi-weights ios-app/Resources/rapfi
+          curl -fL "https://github.com/dotb1ue/rapfi/releases/download/250615/Rapfi-engine.7z" -o /tmp/rapfi-weights/Rapfi-engine.7z
+          7z x /tmp/rapfi-weights/Rapfi-engine.7z -o/tmp/rapfi-weights/extracted -y
+          rm -f ios-app/Resources/rapfi/.gitkeep
+          find /tmp/rapfi-weights/extracted -type f \( -name "config.toml" -o -name "model210901.bin" -o -name "mix9svq*.bin.lz4" \) -exec cp {} ios-app/Resources/rapfi/ \;
+          ls -lh ios-app/Resources/rapfi/
+
+      - name: Generate Xcode project with XcodeGen
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Compile unsigned iOS 27 .app bundle
+        run: |
+          xcodebuild \
+            -project GomokuMaster.xcodeproj \
+            -scheme GomokuMaster \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            BUILD_DIR="$PWD/build-xcode" \
+            build
+
+      - name: Package unsigned .ipa for SideStore / LiveContainer
+        run: |
+          mkdir -p dist/Payload
+          cp -R build-xcode/Release-iphoneos/GomokuMaster.app dist/Payload/
+          cd dist
+          zip -qry GomokuMaster-iOS27-SideStore.ipa Payload
+          ls -lh GomokuMaster-iOS27-SideStore.ipa
+
+      - name: Upload SideStore .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GomokuMaster-iOS27-SideStore-IPA
+          path: dist/GomokuMaster-iOS27-SideStore.ipa
+          retention-days: 30

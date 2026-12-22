@@ -1,0 +1,5 @@
+module GomokuCore {
+    header "gomoku_core.h"
+    header "../../rapfi-bridge/rapfi_ios_bridge.h"
+    export *
+}
