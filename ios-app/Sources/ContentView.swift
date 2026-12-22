@@ -61,7 +61,7 @@ public struct ContentView: View {
                     .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
                 Spacer()
-                Text("iOS 27 · v1.2")
+                Text("iOS 27 · v1.3")
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)

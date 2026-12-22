@@ -88,35 +88,41 @@ jobs:
             BUILD_DIR="$PWD/build-xcode" \
             build
 
-      - name: Verify compiled Info.plist preserves version 1.2.0 & UIBackgroundModes (screen-capture & audio)
+      - name: Verify compiled Info.plist preserves version 1.3.0, AppIcon & UIBackgroundModes
         run: |
           python3 - <<'PY'
           import plistlib, pathlib
-          p = pathlib.Path("build-xcode/Release-iphoneos/GomokuMaster.app/Info.plist")
-          pl = plistlib.loads(p.read_bytes())
+          app = pathlib.Path("build-xcode/Release-iphoneos/GomokuMaster.app")
+          pl = plistlib.loads((app / "Info.plist").read_bytes())
           modes = pl.get("UIBackgroundModes", [])
           ver = pl.get("CFBundleShortVersionString")
+          icons = pl.get("CFBundleIcons", {})
+          icon_pngs = sorted(p.name for p in app.glob("AppIcon*.png"))
           print("Compiled Version:", ver, "Build:", pl.get("CFBundleVersion"))
           print("Compiled UIBackgroundModes:", modes)
           print("Compiled CFBundleDisplayName:", pl.get("CFBundleDisplayName"))
-          assert ver == "1.2.0", f"Unexpected version {ver}"
+          print("Compiled CFBundleIcons:", icons)
+          print("Compiled AppIcon PNGs:", icon_pngs)
+          assert ver == "1.3.0", f"Unexpected version {ver}"
           assert "screen-capture" in modes, f"Missing screen-capture in {modes}"
           assert "audio" in modes, f"Missing audio in {modes}"
           assert "NSScreenCaptureUsageDescription" in pl, "Missing NSScreenCaptureUsageDescription"
-          print("OK: Info.plist verified!")
+          assert "CFBundlePrimaryIcon" in icons, f"Missing CFBundlePrimaryIcon in {icons}"
+          assert len(icon_pngs) > 0, "Missing compiled AppIcon PNG files in .app bundle!"
+          print("OK: Info.plist & AppIcon verified!")
           PY
 
-      - name: Package unsigned v1.2 .ipa for SideStore
+      - name: Package unsigned v1.3 .ipa for SideStore
         run: |
           mkdir -p dist/Payload
           cp -R build-xcode/Release-iphoneos/GomokuMaster.app dist/Payload/
           cd dist
-          zip -qry GomokuMaster-iOS27-v1.2.ipa Payload
-          ls -lh GomokuMaster-iOS27-v1.2.ipa
+          zip -qry GomokuMaster-iOS27-v1.3.ipa Payload
+          ls -lh GomokuMaster-iOS27-v1.3.ipa
 
-      - name: Upload SideStore v1.2 .ipa Artifact
+      - name: Upload SideStore v1.3 .ipa Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GomokuMaster-iOS27-v1.2-IPA
-          path: dist/GomokuMaster-iOS27-v1.2.ipa
+          name: GomokuMaster-iOS27-v1.3-IPA
+          path: dist/GomokuMaster-iOS27-v1.3.ipa
           retention-days: 30
