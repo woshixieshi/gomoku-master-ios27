@@ -32,29 +32,29 @@ public struct PiPRenderState: Sendable {
     )
 }
 
-/// Manages a native iOS Picture-in-Picture floating HUD backed by `AVSampleBufferDisplayLayer`.
-/// Works seamlessly across WeChat, QQ, Safari, and any other iOS game without jailbreak!
+/// Manages a native iOS Picture-in-Picture floating HUD backed by a real UIKit
+/// `SampleBufferHostView` (`layerClass == AVSampleBufferDisplayLayer.self`).
+/// Follows the battle-tested Apple / UIPiPView / Pipify lifecycle so PiP works
+/// reliably across WeChat, QQ, Safari, and any other iOS game without jailbreak.
 public final class PiPOverlayManager: NSObject, ObservableObject {
     @Published public private(set) var isPiPActive: Bool = false
     @Published public private(set) var isPiPPossible: Bool = false
     @Published public private(set) var pipStatusMessage: String = "画中画引擎初始化中…"
+    @Published public private(set) var runtimeBgModesSummary: String = ""
 
-    public let displayLayer = AVSampleBufferDisplayLayer()
-
+    private weak var hostView: SampleBufferHostView?
+    private weak var boundDisplayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var possibleObserver: NSKeyValueObservation?
     private var silentPlayer: AVAudioPlayer?
     private var keepAliveTimer: Timer?
     private var latestState: PiPRenderState = .idle
-    private var frameCounter: Int64 = 0
+    private var pendingStartOnPossible: Bool = false
 
     public override init() {
         super.init()
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1.0).cgColor
-        setupControlTimebase()
+        runtimeBgModesSummary = Self.inspectRuntimeBackgroundModes()
         configureAudioSession()
-        setupPiPController()
     }
 
     deinit {
@@ -63,21 +63,22 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         possibleObserver?.invalidate()
     }
 
-    private func setupControlTimebase() {
-        var timebase: CMTimebase?
-        if CMTimebaseCreateWithSourceClock(
-            allocator: kCFAllocatorDefault,
-            sourceClock: CMClockGetHostTimeClock(),
-            timebaseOut: &timebase
-        ) == noErr, let tb = timebase {
-            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
-            CMTimebaseSetRate(tb, rate: 1.0)
-            displayLayer.controlTimebase = tb
+    /// Reads the live running process's Info.plist `UIBackgroundModes` so the user can
+    /// immediately verify whether SideStore direct install (full modes) or a wrapper container is active.
+    private static func inspectRuntimeBackgroundModes() -> String {
+        let modes = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]) ?? []
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+        let hasAudio = modes.contains("audio")
+        let hasCapture = modes.contains("screen-capture")
+        if hasAudio && hasCapture {
+            return "v\(ver) · 权限正常 (audio + screen-capture)"
         }
+        let modeList = modes.isEmpty ? "无" : modes.joined(separator: ",")
+        return "⚠️ v\(ver) 缺少后台权限(当前: \(modeList))，请直接用 SideStore 安装而非 LiveContainer"
     }
 
     /// Configures exclusive `.playback` + `.moviePlayback` audio session (WITHOUT `.mixWithOthers`,
-    /// which iOS explicitly forbids when starting `AVPictureInPictureController`).
+    /// which iOS explicitly forbids when activating `AVPictureInPictureController`).
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
@@ -85,7 +86,7 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
             try session.setActive(true)
         } catch {
             DispatchQueue.main.async { [weak self] in
-                self?.pipStatusMessage = "音频会话启动失败: \(error.localizedDescription)"
+                self?.pipStatusMessage = "音频会话异常: \(error.localizedDescription)"
             }
         }
     }
@@ -105,14 +106,38 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         silentPlayer?.stop()
     }
 
-    private func setupPiPController() {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else {
-            pipStatusMessage = "当前设备不支持画中画"
+    /// Called by `PiPHostPreviewView` once the `SampleBufferHostView` is mounted in a live `UIWindow`.
+    /// Initializing `AVPictureInPictureController` AFTER the backing `AVSampleBufferDisplayLayer`
+    /// is attached to a real `UIWindow` and has an enqueued frame is critical on iOS 15-27.
+    @MainActor
+    public func attachHostView(_ view: SampleBufferHostView) {
+        self.hostView = view
+        let layer = view.displayLayer
+        layer.videoGravity = .resizeAspect
+        layer.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1.0).cgColor
+
+        // Always feed an initial frame right away so the layer has valid dimensions/content
+        enqueueFrameOnMain(for: latestState, into: layer)
+
+        guard view.window != nil else {
+            pipStatusMessage = "等待视图挂载到窗口…"
             return
         }
 
+        if pipController != nil, boundDisplayLayer === layer {
+            return
+        }
+
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            pipStatusMessage = "当前设备不支持系统画中画"
+            return
+        }
+
+        configureAudioSession()
+        boundDisplayLayer = layer
+
         let contentSource = AVPictureInPictureController.ContentSource(
-            sampleBufferDisplayLayer: displayLayer,
+            sampleBufferDisplayLayer: layer,
             playbackDelegate: self
         )
         let controller = AVPictureInPictureController(contentSource: contentSource)
@@ -121,18 +146,29 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         controller.requiresLinearPlayback = true
         self.pipController = controller
 
+        possibleObserver?.invalidate()
         possibleObserver = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.isPiPPossible = ctrl.isPictureInPicturePossible
-                if ctrl.isPictureInPicturePossible && !self.isPiPActive {
-                    self.pipStatusMessage = "画中画已就绪 · 点击上方按钮或切后台自动浮出"
+                let possible = ctrl.isPictureInPicturePossible
+                self.isPiPPossible = possible
+                if possible {
+                    if self.pendingStartOnPossible && !ctrl.isPictureInPictureActive {
+                        self.pendingStartOnPossible = false
+                        self.pipStatusMessage = "系统已就绪，正在弹出画中画…"
+                        DispatchQueue.main.async {
+                            ctrl.startPictureInPicture()
+                        }
+                    } else if !self.isPiPActive {
+                        self.pipStatusMessage = "画中画已就绪 · 点上方蓝色按钮或直接切去微信即可浮出"
+                    }
+                } else if !self.isPiPActive {
+                    self.pipStatusMessage = "画中画准备中 (等待系统视频层就绪)…"
                 }
             }
         }
 
-        // Start a gentle foreground keepalive + initial crisp frame so iOS immediately enables PiP
-        render(state: .idle)
+        controller.invalidatePlaybackState()
         startKeepAliveTimer()
     }
 
@@ -147,12 +183,19 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
 
     @MainActor
     public func startPiP() {
+        startSilentAudioKeepAlive()
+        if let view = hostView {
+            attachHostView(view)
+        }
+
         guard let pip = pipController else {
-            pipStatusMessage = "画中画控制器未就绪"
+            pipStatusMessage = "画中画控制器尚未绑定窗口，请稍等 1 秒重试"
             return
         }
-        startSilentAudioKeepAlive()
-        render(state: latestState)
+
+        if let layer = boundDisplayLayer {
+            enqueueFrameOnMain(for: latestState, into: layer)
+        }
         pip.invalidatePlaybackState()
         startKeepAliveTimer()
 
@@ -161,19 +204,31 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         }
 
         if pip.isPictureInPicturePossible {
+            pendingStartOnPossible = false
             pipStatusMessage = "正在弹出画中画浮窗…"
-            pip.startPictureInPicture()
+            // Async dispatch matches UIPiPView: synchronous start right after enqueue can be ignored by AVKit
+            DispatchQueue.main.async {
+                pip.startPictureInPicture()
+            }
         } else {
-            pipStatusMessage = "等待系统画中画就绪…"
-            // Retry shortly after audio session & first sample buffer settle
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
-                guard let self, let pip = self.pipController, !pip.isPictureInPictureActive else { return }
-                self.enqueueFrame(for: self.latestState)
-                pip.invalidatePlaybackState()
-                if pip.isPictureInPicturePossible {
-                    pip.startPictureInPicture()
-                } else {
-                    self.pipStatusMessage = "请检查「设置 → 通用 → 画中画 → 自动开启画中画」已打开，且通过 SideStore 直接安装本 App"
+            pendingStartOnPossible = true
+            pipStatusMessage = "正在等待系统允许画中画…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, let pip = self.pipController, !pip.isPictureInPictureActive else { return }
+                    if let layer = self.boundDisplayLayer {
+                        self.enqueueFrameOnMain(for: self.latestState, into: layer)
+                    }
+                    pip.invalidatePlaybackState()
+                    if pip.isPictureInPicturePossible {
+                        self.pendingStartOnPossible = false
+                        pip.startPictureInPicture()
+                    } else {
+                        let supported = AVPictureInPictureController.isPictureInPictureSupported()
+                        let hasWin = self.hostView?.window != nil
+                        let rendererStatus = self.boundDisplayLayer?.sampleBufferRenderer.status.rawValue ?? -1
+                        self.pipStatusMessage = "画中画暂未就绪 (supported=\(supported), win=\(hasWin), st=\(rendererStatus)) · \(self.runtimeBgModesSummary)"
+                    }
                 }
             }
         }
@@ -181,6 +236,7 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
 
     @MainActor
     public func stopPiP() {
+        pendingStartOnPossible = false
         pipController?.stopPictureInPicture()
         stopSilentAudioKeepAlive()
         pipStatusMessage = "画中画已关闭"
@@ -188,11 +244,12 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
 
     private func startKeepAliveTimer() {
         keepAliveTimer?.invalidate()
-        // Keep feeding live frames (every 0.6s) so iOS PiP stays responsive & never freezes
-        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.enqueueFrame(for: self.latestState)
         }
+        RunLoop.main.add(timer, forMode: .common)
+        keepAliveTimer = timer
     }
 
     /// Updates the floating PiP HUD immediately with the latest board state & Rapfi recommendation.
@@ -202,6 +259,20 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
     }
 
     private func enqueueFrame(for state: PiPRenderState) {
+        Task { @MainActor [weak self] in
+            guard let self, let layer = self.boundDisplayLayer ?? self.hostView?.displayLayer else { return }
+            self.enqueueFrameOnMain(for: state, into: layer)
+        }
+    }
+
+    @MainActor
+    private func enqueueFrameOnMain(for state: PiPRenderState, into layer: AVSampleBufferDisplayLayer) {
+        let renderer = layer.sampleBufferRenderer
+        if renderer.status == .failed {
+            renderer.flush()
+        }
+        guard renderer.isReadyForMoreMediaData else { return }
+
         let size: CGSize = (state.style == .miniBoard)
             ? CGSize(width: 540, height: 616)
             : CGSize(width: 600, height: 340)
@@ -210,15 +281,7 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
               let sampleBuffer = makeSampleBuffer(from: pixelBuffer) else {
             return
         }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let renderer = self.displayLayer.sampleBufferRenderer
-            if renderer.status == .failed {
-                renderer.flush()
-            }
-            renderer.enqueue(sampleBuffer)
-        }
+        renderer.enqueue(sampleBuffer)
     }
 
     private func makeSampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
@@ -230,12 +293,12 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
         )
         guard fmtStatus == noErr, let desc = formatDesc else { return nil }
 
-        frameCounter += 1
-        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        // Proven UIPiPView / Pipify timing: CACurrentMediaTime() + immediate display attachment
+        let now = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 60)
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 2),
+            duration: CMTime(seconds: 1, preferredTimescale: 60),
             presentationTimeStamp: now,
-            decodeTimeStamp: .invalid
+            decodeTimeStamp: now
         )
 
         var sampleBuffer: CMSampleBuffer?
@@ -275,7 +338,7 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
             kCFAllocatorDefault,
             w,
             h,
-            kCVPixelFormatType_32BGRA,
+            kCVPixelFormatType_32ARGB,
             attrs as CFDictionary,
             &pxBuf
         ) == kCVReturnSuccess, let buffer = pxBuf else {
@@ -287,7 +350,7 @@ public final class PiPOverlayManager: NSObject, ObservableObject {
 
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue
 
         guard let ctx = CGContext(
             data: base,
@@ -649,8 +712,22 @@ extension PiPOverlayManager: AVPictureInPictureControllerDelegate {
     ) {
         DispatchQueue.main.async { [weak self] in
             self?.isPiPActive = false
+            self?.pendingStartOnPossible = false
             self?.pipStatusMessage = "画中画启动失败: \(error.localizedDescription)"
         }
+    }
+
+    public func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(true)
+    }
+
+    public func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> Bool {
+        false
     }
 }
 
@@ -666,7 +743,8 @@ extension PiPOverlayManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     public func pictureInPictureControllerTimeRangeForPlayback(
         _ pictureInPictureController: AVPictureInPictureController
     ) -> CMTimeRange {
-        CMTimeRange(start: .zero, duration: .positiveInfinity)
+        // Finite 24-hour time range suppresses AVKit timer overhead on iOS 16-27 (UIPiPView fix #17)
+        CMTimeRange(start: .zero, duration: CMTime(value: 3600 * 24, timescale: 1))
     }
 
     public func pictureInPictureControllerIsPlaybackPaused(
@@ -691,40 +769,47 @@ extension PiPOverlayManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     }
 }
 
-/// Embeds `PiPOverlayManager.displayLayer` in SwiftUI so iOS enables Picture-in-Picture
-/// and the user can also preview the live floating card directly inside the app.
-public struct PiPHostPreviewView: UIViewRepresentable {
-    public let displayLayer: AVSampleBufferDisplayLayer
-
-    public init(displayLayer: AVSampleBufferDisplayLayer) {
-        self.displayLayer = displayLayer
+/// UIKit backing view whose `layerClass` IS `AVSampleBufferDisplayLayer` (Apple-recommended pattern).
+public final class SampleBufferHostView: UIView {
+    public override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
     }
 
-    public func makeUIView(context: Context) -> LayerHostUIView {
-        let view = LayerHostUIView()
-        view.attach(displayLayer)
+    public var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
+    }
+
+    public var onMovedToWindow: (@MainActor (SampleBufferHostView) -> Void)?
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onMovedToWindow?(self)
+        }
+    }
+}
+
+/// Embeds `SampleBufferHostView` in SwiftUI and binds `PiPOverlayManager` once mounted in a `UIWindow`.
+public struct PiPHostPreviewView: UIViewRepresentable {
+    public let pipManager: PiPOverlayManager
+
+    public init(pipManager: PiPOverlayManager) {
+        self.pipManager = pipManager
+    }
+
+    public func makeUIView(context: Context) -> SampleBufferHostView {
+        let view = SampleBufferHostView()
+        view.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1.0)
+        view.onMovedToWindow = { [weak pipManager] mountedView in
+            pipManager?.attachHostView(mountedView)
+        }
+        pipManager.attachHostView(view)
         return view
     }
 
-    public func updateUIView(_ uiView: LayerHostUIView, context: Context) {
-        uiView.attach(displayLayer)
-    }
-
-    public final class LayerHostUIView: UIView {
-        private weak var hostedLayer: AVSampleBufferDisplayLayer?
-
-        public func attach(_ layerToHost: AVSampleBufferDisplayLayer) {
-            if hostedLayer !== layerToHost {
-                layerToHost.removeFromSuperlayer()
-                layer.addSublayer(layerToHost)
-                hostedLayer = layerToHost
-            }
-            layerToHost.frame = bounds
-        }
-
-        public override func layoutSubviews() {
-            super.layoutSubviews()
-            hostedLayer?.frame = bounds
+    public func updateUIView(_ uiView: SampleBufferHostView, context: Context) {
+        if uiView.window != nil {
+            pipManager.attachHostView(uiView)
         }
     }
 }

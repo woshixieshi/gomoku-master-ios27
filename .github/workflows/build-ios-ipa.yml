@@ -88,32 +88,35 @@ jobs:
             BUILD_DIR="$PWD/build-xcode" \
             build
 
-      - name: Verify compiled Info.plist preserves UIBackgroundModes (screen-capture & audio)
+      - name: Verify compiled Info.plist preserves version 1.2.0 & UIBackgroundModes (screen-capture & audio)
         run: |
           python3 - <<'PY'
           import plistlib, pathlib
           p = pathlib.Path("build-xcode/Release-iphoneos/GomokuMaster.app/Info.plist")
           pl = plistlib.loads(p.read_bytes())
           modes = pl.get("UIBackgroundModes", [])
+          ver = pl.get("CFBundleShortVersionString")
+          print("Compiled Version:", ver, "Build:", pl.get("CFBundleVersion"))
           print("Compiled UIBackgroundModes:", modes)
           print("Compiled CFBundleDisplayName:", pl.get("CFBundleDisplayName"))
+          assert ver == "1.2.0", f"Unexpected version {ver}"
           assert "screen-capture" in modes, f"Missing screen-capture in {modes}"
           assert "audio" in modes, f"Missing audio in {modes}"
           assert "NSScreenCaptureUsageDescription" in pl, "Missing NSScreenCaptureUsageDescription"
           print("OK: Info.plist verified!")
           PY
 
-      - name: Package unsigned .ipa for SideStore / LiveContainer
+      - name: Package unsigned v1.2 .ipa for SideStore
         run: |
           mkdir -p dist/Payload
           cp -R build-xcode/Release-iphoneos/GomokuMaster.app dist/Payload/
           cd dist
-          zip -qry GomokuMaster-iOS27-SideStore.ipa Payload
-          ls -lh GomokuMaster-iOS27-SideStore.ipa
+          zip -qry GomokuMaster-iOS27-v1.2.ipa Payload
+          ls -lh GomokuMaster-iOS27-v1.2.ipa
 
-      - name: Upload SideStore .ipa Artifact
+      - name: Upload SideStore v1.2 .ipa Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GomokuMaster-iOS27-SideStore-IPA
-          path: dist/GomokuMaster-iOS27-SideStore.ipa
+          name: GomokuMaster-iOS27-v1.2-IPA
+          path: dist/GomokuMaster-iOS27-v1.2.ipa
           retention-days: 30

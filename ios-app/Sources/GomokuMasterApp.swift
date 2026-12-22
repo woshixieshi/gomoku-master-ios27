@@ -1,7 +1,14 @@
 import SwiftUI
+import AVFoundation
 
 @main
 struct GomokuMasterApp: App {
+    init() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? session.setActive(true)
+    }
+
     var body: some Scene {
         WindowGroup {
             if #available(iOS 27.0, *) {

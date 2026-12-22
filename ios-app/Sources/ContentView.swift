@@ -61,7 +61,7 @@ public struct ContentView: View {
                     .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
                 Spacer()
-                Text("iOS 27 原生")
+                Text("iOS 27 · v1.2")
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -76,6 +76,16 @@ public struct ContentView: View {
                 Text("纯内存帧流识别 · 绝不录像存相册 · 0 MB 手机空间占用")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.70))
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: vm.pipManager.runtimeBgModesSummary.contains("⚠️") ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
+                    .font(.caption2)
+                    .foregroundStyle(vm.pipManager.runtimeBgModesSummary.contains("⚠️") ? .orange : accentJade)
+                Text(vm.pipManager.runtimeBgModesSummary)
+                    .font(.caption2)
+                    .foregroundStyle(vm.pipManager.runtimeBgModesSummary.contains("⚠️") ? .orange : .white.opacity(0.76))
+                    .lineLimit(2)
             }
         }
         .padding(12)
@@ -278,8 +288,9 @@ public struct ContentView: View {
             }
             .pickerStyle(.segmented)
 
-            // Embedded live AVSampleBufferDisplayLayer host (kept visible on-screen so iOS activates PiP immediately)
-            PiPHostPreviewView(displayLayer: vm.pipManager.displayLayer)
+            // Embedded live AVSampleBufferDisplayLayer host (kept visible on-screen with stable identity)
+            PiPHostPreviewView(pipManager: vm.pipManager)
+                .id("stable-pip-host-view")
                 .frame(height: vm.pipStyle == .miniBoard ? 136 : 104)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(
